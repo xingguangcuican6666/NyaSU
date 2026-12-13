@@ -6,6 +6,9 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#ifdef KSU_ABK_CONTROL
+#include <linux/abk_control.h>
+#endif
 #include <linux/version.h>
 #include <linux/thread_info.h>
 #include "uapi/supercall.h"
@@ -804,6 +807,63 @@ out:
 
 // IOCTL handlers mapping table
 // clang-format off
+#ifdef KSU_ABK_CONTROL
+/* ABK_CONTROL_SUPERCALL_BRIDGE */
+static int do_abk_control_get_status(void __user *arg)
+{
+    struct abk_control_status_cmd cmd;
+    char *json = NULL;
+    size_t json_len = 0;
+    u64 user_data;
+    u64 user_len;
+    int ret;
+
+    if (copy_from_user(&cmd, arg, sizeof(cmd)))
+        return -EFAULT;
+
+    user_data = cmd.data;
+    user_len = cmd.data_len;
+
+    ret = abk_control_get_status_json(&json, &json_len);
+    if (ret)
+        return ret;
+
+    cmd.data_len = json_len;
+    if (!user_data || user_len < json_len) {
+        ret = -ENOSPC;
+        goto out;
+    }
+
+    if (json_len && copy_to_user((void __user *)(unsigned long)user_data, json, json_len)) {
+        ret = -EFAULT;
+        goto out_free;
+    }
+
+    ret = 0;
+out:
+    if (copy_to_user(arg, &cmd, sizeof(cmd)))
+        ret = -EFAULT;
+out_free:
+    kfree(json);
+    return ret;
+}
+
+static int do_abk_control_run_command(void __user *arg)
+{
+    struct abk_control_command_cmd cmd;
+    char command[ABK_CONTROL_MAX_COMMAND];
+
+    if (copy_from_user(&cmd, arg, sizeof(cmd)))
+        return -EFAULT;
+    if (!cmd.command || cmd.command_len == 0 || cmd.command_len > ABK_CONTROL_MAX_COMMAND)
+        return -EINVAL;
+    if (copy_from_user(command, (void __user *)(unsigned long)cmd.command, cmd.command_len))
+        return -EFAULT;
+
+    return abk_control_run_command(command, cmd.command_len);
+}
+#endif
+
 static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
     { 
         .cmd = KSU_IOCTL_GRANT_ROOT,
@@ -957,6 +1017,20 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .handler = do_lookup_symbols,
         .perm_check = only_root
     },
+#ifdef KSU_ABK_CONTROL
+    {
+        .cmd = ABK_CONTROL_IOCTL_GET_STATUS,
+        .name = "ABK_CONTROL_GET_STATUS",
+        .handler = do_abk_control_get_status,
+        .perm_check = manager_or_root
+    },
+    {
+        .cmd = ABK_CONTROL_IOCTL_RUN_COMMAND,
+        .name = "ABK_CONTROL_RUN_COMMAND",
+        .handler = do_abk_control_run_command,
+        .perm_check = manager_or_root
+    },
+#endif
     {
         .cmd = 0,
         .name = NULL,

@@ -92,6 +92,19 @@ endif
 
 ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
 
+# ABK Control is linked into NyaSU. Recheck external metadata on each build
+# because module.conf files and ABK_BUILD_* variables can change independently.
+KSU_ABK_CONTROL ?= 1
+ifeq ($(KSU_ABK_CONTROL),1)
+ccflags-y += -DKSU_ABK_CONTROL
+kernelsu-objs += abk_control/core.o abk_control_manifest.o
+targets += abk_control_manifest.c
+quiet_cmd_abk_manifest = ABK     $@
+      cmd_abk_manifest = bash "$<" "$@"
+$(obj)/abk_control_manifest.c: $(KSU_KERNEL_DIR)/abk_control/manifest.sh FORCE
+	$(call cmd,abk_manifest)
+endif
+
 # preinit runner: a static nolibc binary embedded into kernelsu, see preinit/.
 # It is built against the installed UAPI headers of the target kernel
 # (CONFIG_HEADERS_INSTALL, enabled by gki_defconfig).
