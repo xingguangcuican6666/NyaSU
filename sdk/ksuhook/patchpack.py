@@ -44,10 +44,26 @@ def _target(targets, common: Path, android: str, kernel: str) -> str:
     return candidates[0]
 
 
-def plan(root: Path, kernel_root: Path, android: str, kernel: str, log):
+def read_spec(root):
     spec = json.loads(_file(root, "patchpack.json").read_text(encoding="utf-8"))
-    if spec["format"] != 1 or not spec["steps"]:
+    if not isinstance(spec, dict) or spec.get("format") != 1 or not isinstance(spec.get("steps"), list) or not spec["steps"]:
         raise ValueError("需要非空的 format 1 补丁包")
+    for step in spec["steps"]:
+        if not isinstance(step, dict) or step.get("op") not in (
+            "host", "config", "reverse", "copy", "append", "replace", "drop_continuation"
+        ):
+            raise ValueError("无效补丁操作")
+        if not isinstance(step.get("path"), str) or not step["path"].startswith(("common/", "KernelSU/")):
+            raise ValueError("无效补丁目标")
+        if step["op"] == "host" and not isinstance(step.get("name"), str):
+            raise ValueError("缺少宿主操作名")
+    return spec
+
+
+def plan(root: Path, kernel_root: Path, android: str, kernel: str, log):
+    spec = read_spec(root)
+    if "kernels" in spec and kernel not in spec["kernels"]:
+        raise ValueError(f"{root.name}: 不支持内核 {kernel}")
     tag = ""
     if "targets" in spec:
         tag = _target(spec["targets"], kernel_root / "common", android, kernel)
@@ -58,6 +74,8 @@ def plan(root: Path, kernel_root: Path, android: str, kernel: str, log):
         raise ValueError(f"未知子模块 {selected}，可选 {sorted(children)}")
     result = []
     for step in spec["steps"]:
+        if "kernels" in step and kernel not in step["kernels"]:
+            continue
         if selected and step.get("child", selected) != selected:
             continue
         if "option" in step and not selected:
@@ -72,6 +90,10 @@ def plan(root: Path, kernel_root: Path, android: str, kernel: str, log):
         repo, name = step["path"].split("/", 1)
         if repo not in ("common", "KernelSU"):
             raise ValueError(f"无效补丁仓库 {repo}")
+        if step["op"] in ("host", "config"):
+            expected = "." if step["op"] == "host" else DEFCONFIG
+            if repo != "common" or name != expected:
+                raise ValueError(f"无效操作目标: {repo}/{name}")
         source = None
         if "source" in step:
             source = _file(root, step["source"].replace("{tag}", tag)).resolve()
@@ -81,9 +103,88 @@ def plan(root: Path, kernel_root: Path, android: str, kernel: str, log):
     return result
 
 
-def apply_step(tree: Path, action, run):
+DEFCONFIG = "arch/arm64/configs/gki_defconfig"
+_ASSIGN = re.compile(r"^(CONFIG_[A-Za-z0-9_]+)=(.+)$")
+_UNSET = re.compile(r"^# (CONFIG_[A-Za-z0-9_]+) is not set$")
+
+
+def _setting(line):
+    match = _ASSIGN.fullmatch(line) or _UNSET.fullmatch(line)
+    return match[1] if match else None
+
+
+def _write_settings(path, settings):
+    lines = [line for line in path.read_text().splitlines() if _setting(line) not in settings]
+    path.write_text("\n".join(lines + list(settings.values())) + "\n")
+
+
+class ConfigMerge:
+    """Extract symbol changes so two independent additions at EOF do not conflict."""
+
+    def __init__(self):
+        self.settings = {}
+
+    def declare(self, values, label):
+        # Record even settings that already equal the baseline. Otherwise another
+        # pack could change an explicit request without producing a conflict.
+        for key, value in values.items():
+            self.record(key, f"{key}={value}", label)
+
+    def record(self, key, line, label):
+        previous = self.settings.get(key)
+        if previous and previous[0] != line:
+            raise ValueError(f"{key} 冲突: {previous[1]} / {label}")
+        self.settings[key] = (line, label)
+
+    def collect(self, tree, original, label):
+        path = _file(tree, DEFCONFIG)
+        if original is None or not path.exists() or original == path.read_bytes():
+            return
+        old, new = original.decode().splitlines(), path.read_text().splitlines()
+        before = {key: line for line in old if (key := _setting(line))}
+        after = {key: line for line in new if (key := _setting(line))}
+        # Leave structural edits (including deletions) to the normal git merge.
+        if before.keys() - after.keys() or (
+            [l for l in old if l.strip() and not _setting(l)] !=
+            [l for l in new if l.strip() and not _setting(l)]
+        ):
+            return
+        for key, line in after.items():
+            if before.get(key) == line:
+                continue
+            self.record(key, line, label)
+        path.write_bytes(original)
+
+    def write(self, tree):
+        if self.settings:
+            _write_settings(_file(tree, DEFCONFIG), {k: v[0] for k, v in self.settings.items()})
+
+
+def config_snapshot(tree):
+    path = _file(tree, DEFCONFIG)
+    return path.read_bytes() if path.is_file() else None
+
+
+def apply_step(tree: Path, action, run, *, handlers=None, configs=None, label=""):
     name, step, source = action
     op = step["op"]
+    if op == "host":
+        handler = (handlers or {}).get(step["name"])
+        if name != "." or handler is None:
+            raise ValueError(f"未注册的宿主操作: {step['name']}")
+        handler(tree)
+        return
+    if op == "config":
+        values = step["values"]
+        if name != DEFCONFIG or not isinstance(values, dict) or not values:
+            raise ValueError("无效 defconfig 操作")
+        for key, value in values.items():
+            if not re.fullmatch(r"CONFIG_[A-Za-z0-9_]+", key) or not isinstance(value, str) or not re.fullmatch(r'[^\x00-\x1f]+', value):
+                raise ValueError(f"无效内核配置 {key}")
+        if configs is not None:
+            configs.declare(values, label)
+        _write_settings(_file(tree, name), {k: f"{k}={v}" for k, v in values.items()})
+        return
     if op == "reverse":
         if name != "." or source is None:
             raise ValueError("reverse 必须以仓库根目录为目标并提供补丁")

@@ -125,9 +125,19 @@ def parse_module(root: Path) -> Module:
     module_id = _ident(str(_req(props, "id", where_prop)), where_prop, "模块 id")
 
     hooks_file = root / "hooks.toml"
-    if not hooks_file.is_file():
+    declarative = (root / "patchpack.json").is_file()
+    if declarative:
+        from .patchpack import read_spec
+        try:
+            read_spec(root)
+        except (OSError, ValueError) as exc:
+            raise SpecError(str(exc), str(root / "patchpack.json")) from exc
+    if hooks_file.is_file():
+        raw = _load_toml(hooks_file.read_text(encoding="utf-8"), str(hooks_file))
+    elif declarative:
+        raw = {}
+    else:
         raise SpecError("缺少 hooks.toml", str(hooks_file))
-    raw = _load_toml(hooks_file.read_text(encoding="utf-8"), str(hooks_file))
 
     hooks: list[Hook] = []
     for item in raw.get("hook", []):
@@ -155,7 +165,7 @@ def parse_module(root: Path) -> Module:
             )
         )
 
-    if not hooks:
+    if not hooks and hooks_file.is_file():
         raise SpecError("至少需要一个 [[hook]]", str(hooks_file))
 
     seen: dict[str, str] = {}
@@ -173,7 +183,7 @@ def parse_module(root: Path) -> Module:
         targets[hook.target] = hook.id
 
     sources = tuple(sorted((root / "src").glob("*.c"))) if (root / "src").is_dir() else ()
-    if not sources:
+    if not sources and hooks:
         raise SpecError("src/ 下没有 C 源文件", str(root))
 
     patches_dir = root / "patches" if (root / "patches").is_dir() else None

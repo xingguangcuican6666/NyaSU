@@ -268,6 +268,19 @@ class Group:
         return "+".join(module.id for module in self.modules)
 
 
+def ordered_modules(modules):
+    remaining = {m.id: m for m in modules}
+    done = set()
+    while remaining:
+        ready = [m for m in remaining.values() if set(m.depends) <= done]
+        if not ready:
+            raise PatchError("缺少依赖或依赖成环")
+        module = min(ready, key=lambda m: (-m.priority, m.id))
+        yield module
+        done.add(module.id)
+        del remaining[module.id]
+
+
 def group_modules(modules: list[ModuleInfo]) -> list[Group]:
     """按 depends 求连通分量；缺失依赖与环都直接失败。"""
     by_id = {module.id: module for module in modules}
@@ -301,7 +314,7 @@ def group_modules(modules: list[ModuleInfo]) -> list[Group]:
             members.append(by_id[current])
             stack.extend(sorted(adjacency[current] - seen))
         groups.append(Group(modules=sorted(members, key=lambda m: m.id)))
-    return sorted(groups, key=lambda g: g.modules[0].id)
+    return sorted(groups, key=lambda g: min(((-m.priority, m.id) for m in g.modules if not m.depends), default=(0, g.name)))
 
 
 def detect_cycle(modules: list[ModuleInfo]) -> list[str] | None:
@@ -528,6 +541,7 @@ def apply_modules(
     manager_cert_size: str,
     manager_cert_sha256: str,
     log=print,
+    handlers=None,
 ) -> ApplyResult:
     modules = discover_modules(module_dirs)
     if not modules:
@@ -553,7 +567,7 @@ def apply_modules(
     routed = {}
     for group in groups:
         per_repo = {}
-        for module in sorted(group.modules, key=lambda m: (-m.priority, m.id)):
+        for module in ordered_modules(group.modules):
             if module.id in packs:
                 try:
                     for repo, action in patchpack.plan(module.root, kernel_root, android_version, kernel_version, log):
@@ -593,6 +607,7 @@ def apply_modules(
         )
 
     # ---- 分组工作区
+    configs = patchpack.ConfigMerge()
     group_diffs: dict[str, dict[str, str]] = {}
     for group in groups:
         per_repo = group_patches[group.name]
@@ -604,10 +619,12 @@ def apply_modules(
             tree = state.worktree_at(workroot, group.name)
             state.worktree(tree)
             try:
+                original = patchpack.config_snapshot(tree) if repo_name == "common" else None
                 for index, body in enumerate(texts, start=1):
                     if not isinstance(body, str):
                         try:
-                            patchpack.apply_step(tree, body, _run)
+                            patchpack.apply_step(tree, body, _run, handlers=handlers,
+                                                 configs=configs, label=group.name)
                         except (OSError, ValueError, KeyError, TypeError, PatchError) as exc:
                             raise PatchError(f"{group.name}/{repo_name} 步骤 {index}: {exc}") from exc
                         continue
@@ -617,7 +634,14 @@ def apply_modules(
                     # 去掉 a/ 与仓库目录两层，落到仓库内相对路径。
                     _run(["git", "apply", "--check", "-p2", str(patch_file)], cwd=tree)
                     _run(["git", "apply", "-p2", str(patch_file)], cwd=tree)
-                diffs[repo_name] = state.diff(tree)
+                if original is not None:
+                    try:
+                        configs.collect(tree, original, group.name)
+                    except ValueError as exc:
+                        raise PatchError(str(exc)) from exc
+                delta = state.diff(tree)
+                if delta:
+                    diffs[repo_name] = delta
             finally:
                 state.drop_worktree(tree)
         group_diffs[group.name] = diffs
@@ -645,6 +669,9 @@ def apply_modules(
                     )
                 _run(["git", "apply", "-p1", str(patch_file)], cwd=tree)
             log(f"已合并分组 {group.name}")
+
+        if "common" in integration:
+            configs.write(integration["common"])
 
         # NyaSU Manager identity must match the ABK APK certificate used by this build.
         if "KernelSU" in integration:
