@@ -29,6 +29,16 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+if __package__:
+    from . import patchpack
+else:
+    # ABK loads this file directly with spec_from_file_location.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import patchpack
+    finally:
+        sys.path.pop(0)
+
 URL_PREFIXES = ("https://", "http://", "ssh://", "git@", "git://")
 MODULE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DIFF_HEADER = re.compile(r"^diff --git a/(?P<path>\S+) b/(?P<path2>\S+)$", re.M)
@@ -487,6 +497,10 @@ def configure_nyasu_manager(repo: Path, cert_size: str, cert_sha256: str) -> Non
         "KSU_EXPECTED_HASH": cert_sha256.lower(),
     }
     for key, value in values.items():
+        if re.search(rf"(?m)^override {key} :=", text):
+            if not re.search(rf"(?m)^override {key} := {re.escape(value)}$", text):
+                raise PatchError(f"ABK Manager 配置与内置证书不符: {key}")
+            continue
         pattern = re.compile(rf"(?m)^[ \t]*{key}[ \t]*[?:+]?=.*$")
         replacement = f"{key} := {value}"
         text, count = pattern.subn(replacement, text)
@@ -529,25 +543,31 @@ def apply_modules(
     if not ksu_repo_path.is_dir():
         raise PatchError(f"未找到 KernelSU 子树: {ksu_repo_path}")
 
-    run_ksuhook(
-        sdk_dir,
-        ["validate", "--repo", str(ksu_repo_path), "--packs", *[str(m.root) for m in modules]],
-        log=log,
-    )
+    packs = {m.id for m in modules if (m.root / "patchpack.json").is_file()}
+    hooks = [str(m.root) for m in modules if m.id not in packs or (m.root / "hooks.toml").is_file()]
+    if hooks:
+        run_ksuhook(sdk_dir, ["validate", "--repo", str(ksu_repo_path), "--packs", *hooks], log=log)
 
-    # ---- 收集补丁并按 repo 路由
-    group_patches: dict[str, dict[str, list[str]]] = {}
-    routed: dict[str, dict[str, str]] = {}
+    # Resolve every target before creating any worktrees.
+    group_patches = {}
+    routed = {}
     for group in groups:
-        per_repo: dict[str, list[str]] = {}
-        for module, patch in order_patches(group.modules, android_version, kernel_version):
-            text = patch.read_text(encoding="utf-8")
-            try:
-                buckets = route_patch(text)
-            except PatchError as exc:
-                raise PatchError(f"{module.id} / {patch.name}: {exc}") from exc
-            for repo, body in buckets.items():
-                per_repo.setdefault(repo, []).append(body)
+        per_repo = {}
+        for module in sorted(group.modules, key=lambda m: (-m.priority, m.id)):
+            if module.id in packs:
+                try:
+                    for repo, action in patchpack.plan(module.root, kernel_root, android_version, kernel_version, log):
+                        per_repo.setdefault(repo, []).append(action)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    raise PatchError(f"{module.id}: {exc}") from exc
+            for patch in module.patches_for(android_version, kernel_version):
+                text = patch.read_text(encoding="utf-8")
+                try:
+                    buckets = route_patch(text)
+                except PatchError as exc:
+                    raise PatchError(f"{module.id} / {patch.name}: {exc}") from exc
+                for repo, body in buckets.items():
+                    per_repo.setdefault(repo, []).append(body)
         group_patches[group.name] = per_repo
         for repo in per_repo:
             routed.setdefault(repo, {})
@@ -585,6 +605,12 @@ def apply_modules(
             state.worktree(tree)
             try:
                 for index, body in enumerate(texts, start=1):
+                    if not isinstance(body, str):
+                        try:
+                            patchpack.apply_step(tree, body, _run)
+                        except (OSError, ValueError, KeyError, TypeError, PatchError) as exc:
+                            raise PatchError(f"{group.name}/{repo_name} 步骤 {index}: {exc}") from exc
+                        continue
                     patch_file = workroot / "groups" / _safe(group.name) / f"{repo_name}-{index}.patch"
                     patch_file.write_text(body, encoding="utf-8")
                     # 用户补丁以 KERNEL_ROOT 为根（a/common/...）；在 <repo> worktree 里用 -p2
@@ -629,14 +655,14 @@ def apply_modules(
         # ---- NyaSU 生成（仅一次，作用于合并后的 KernelSU）
         sdkgen_repo = integration.get("KernelSU")
         generated_sha = ""
-        if sdkgen_repo is not None:
+        if sdkgen_repo is not None and hooks:
             out = workroot / "nyasu-sdkgen.patch"
             run_ksuhook(
                 sdk_dir,
                 [
                     "generate",
                     "--repo", str(sdkgen_repo),
-                    "--packs", *[str(m.root) for m in modules],
+                    "--packs", *hooks,
                     "--out", str(out),
                 ],
                 log=log,
@@ -647,6 +673,7 @@ def apply_modules(
             log(f"NyaSU 生成补丁 sha256: {generated_sha[:16]}…")
 
         # ---- 回填活树
+        pending = []
         final_digest = hashlib.sha256()
         for repo_name, state in sorted(repos.items()):
             body = state.diff(integration[repo_name])
@@ -660,12 +687,14 @@ def apply_modules(
                     "KSU_EXPECTED_HASH": manager_cert_sha256.lower(),
                 }
                 for key, value in expected.items():
-                    if not re.search(rf"(?m)^{key} := {re.escape(value)}$", final_text):
+                    if not re.search(rf"(?m)^(?:override )?{key} := {re.escape(value)}$", final_text):
                         raise PatchError(f"NyaSU 集成源码未保留 ABK Manager 配置 {key}={value}")
             final_digest.update(body.encode("utf-8"))
             patch_file = workroot / f"final-{repo_name}.patch"
             patch_file.write_text(body, encoding="utf-8")
             _run(["git", "apply", "--check", "-p1", str(patch_file)], cwd=state.path)
+            pending.append((repo_name, state, patch_file))
+        for repo_name, state, patch_file in pending:
             _run(["git", "apply", "-p1", str(patch_file)], cwd=state.path)
             log(f"{repo_name}: 已回填活树")
         counts = {

@@ -1,9 +1,38 @@
 # 模块格式规范 v1
 
-模块是 **纯构建期源码包**：只描述"要改 KernelSU 的哪个函数、用哪段 C 代码改"。
+模块是 **纯构建期源码包**。函数 hook 包由 SDK 生成包装，声明式补丁包由构建编排器处理。
 它不产出可刷入的 ZIP，也不含 `customize.sh` / `service.sh` / `webroot`。
 
-## 目录布局
+## 声明式补丁包
+
+`ksuhook.orchestrator apply` 支持在 `module.prop` 旁放置 `patchpack.json`。
+纯补丁包不需要 `hooks.toml`、`src/` 或占位函数。混合包可同时声明 hook。
+仅含补丁的模块不传给单独的 `validate` / `generate` 命令。
+
+```json
+{
+  "format": 1,
+  "targets": {"android14-6.1": {"android14-6.1-2026-03_r15": [162]}},
+  "steps": [
+    {"op": "copy", "source": "files/demo.h", "path": "common/include/linux/demo.h"},
+    {"op": "reverse", "source": "patches/{tag}.patch", "path": "common/."}
+  ]
+}
+```
+
+省略 `targets` 可跨版本使用。提供时会核对 Android 版本、内核版本和
+common/Makefile 中的 SUBLEVEL。指定 ABK_INPUT_OS_PATCH_LEVEL（YYYY-MM）后按月过滤，
+必须唯一匹配。编排器先解析所有包，在分组工作树中依次应用 steps 和原有版本目录补丁。
+操作只允许落在 common 或 KernelSU 工作树中，文件路径禁止符号链接。
+
+- `copy` 从模块复制到新文件。`reverse` 以目标仓库为根反向应用 -p1 补丁。
+- `append` 追加 text。`replace` 将第一处 old 改为 new，optional 为 true 时允许不匹配。
+- `drop_continuation` 删除包含 contains 且上行含 after 的宏续行，将上行末尾的逗号和反斜线改为右括号。
+- 文本操作可用 `when` 或 `unless` 判断同仓库下的 file 是否包含 contains。
+- `skip` 列出无差异的完整标签。`child` 指定子模块，ABK_MODULE_CHILD_ID 可选择单个子模块。
+  默认执行未设置 option 的步骤。option 指定的 ABK_MODULE_* 环境变量为 1 时额外执行对应步骤。
+
+## 函数 hook 包目录布局
 
 ```bash
 <module>/
