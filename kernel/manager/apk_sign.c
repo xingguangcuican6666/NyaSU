@@ -23,6 +23,9 @@
 #include "uapi/app_profile.h"
 #include "klog.h" // IWYU pragma: keep
 
+// Android Gradle Plugin dependency metadata present in ABK release APKs.
+#define ABK_DEPENDENCY_INFO_BLOCK_ID 0x504b4453u
+
 struct sdesc {
     struct shash_desc shash;
     char ctx[];
@@ -115,6 +118,23 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
     if (certificate_size > INT_MAX || certificate_size > (u64)(certificates_end - *pos))
         return false;
 
+#ifdef KSU_ABK_MANAGER
+    if (certificate_size != expected_size || certificate_size != EXPECTED_SIZE)
+        return false;
+
+    // Keep the pinned ABK certificate off the kernel stack.
+    unsigned char *cert = kmalloc(certificate_size, GFP_KERNEL);
+    if (!cert)
+        return false;
+
+    unsigned char digest[SHA256_DIGEST_SIZE];
+    bool valid = read_exact(fp, cert, certificate_size, pos, certificates_end) &&
+                 !ksu_sha256(cert, certificate_size, digest);
+    kfree(cert);
+    if (!valid)
+        return false;
+
+#else
 #define CERT_MAX_LENGTH 1024
     if (certificate_size != expected_size)
         return false;
@@ -134,6 +154,7 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
         return false;
     }
 
+#endif
     char hash_str[SHA256_DIGEST_SIZE * 2 + 1];
     hash_str[SHA256_DIGEST_SIZE * 2] = '\0';
 
@@ -153,6 +174,9 @@ static __always_inline bool check_v2_signature(char *path, unsigned expected_siz
 
     bool v2_signing_valid = false;
     int v2_signing_blocks = 0;
+#ifdef KSU_ABK_MANAGER
+    bool has_dependency_info = false;
+#endif
 
     int i;
     struct file *fp = ksu_filp_open_nonotify(path, O_RDONLY | O_NOATIME);
@@ -247,6 +271,13 @@ static __always_inline bool check_v2_signature(char *path, unsigned expected_siz
         if (id == 0x7109871au) {
             v2_signing_blocks++;
             v2_signing_valid = check_block(fp, &pos, pair_end, expected_size, expected_sha256);
+#ifdef KSU_ABK_MANAGER
+        } else if (id == ABK_DEPENDENCY_INFO_BLOCK_ID) {
+            // Metadata is optional and never counts as a signer.
+            if (has_dependency_info)
+                goto invalid;
+            has_dependency_info = true;
+#endif
         } else if (id != 0x42726577u) { // APK verity padding
             // https://cs.android.com/android/platform/superproject/+/android-latest-release:tools/apksig/src/main/java/com/android/apksig/internal/apk/ApkSigningBlockUtils.java;l=102;drc=ebe4dfd4fd6550c949a6c7c2427484bf5e96500b
 #ifdef CONFIG_KSU_DEBUG
