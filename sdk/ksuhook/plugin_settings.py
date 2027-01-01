@@ -92,7 +92,7 @@ def compile_pack(root, props):
     spec = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
     fields(spec, "schema title groups storage")
     check(integer(spec.get("schema")) == 1, "schema")
-    check(spec.get("storage", "runtime") in ("runtime", "plugin"), "storage")
+    check(spec.get("storage", "runtime") in ("runtime", "plugin", "persistent"), "storage")
     text(spec.get("title"), "title")
     keys, groups, rules = set(), set(), []
     for group in items(spec.get("groups"), 12):

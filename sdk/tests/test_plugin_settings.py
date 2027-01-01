@@ -41,3 +41,17 @@ def test_paths_and_keys(tmp_path):
     (tmp_path / "settings.json").write_text('{"schema":1,"schema":1}')
     with pytest.raises(ValueError, match="duplicate"):
         generate([entry])
+
+
+@pytest.mark.parametrize("storage", ["runtime", "plugin", "persistent", "unsupported"])
+def test_storage_policy(tmp_path, storage):
+    entry = pack(tmp_path, dict(type="switch", default=False))
+    path = tmp_path / "settings.json"
+    spec = json.loads(path.read_text())
+    spec["storage"] = storage
+    path.write_text(json.dumps(spec))
+    if storage == "unsupported":
+        with pytest.raises(ValueError, match="storage"):
+            generate([entry])
+    else:
+        assert storage in generate([entry])
