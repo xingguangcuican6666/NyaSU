@@ -112,3 +112,5 @@ kernelsu-objs += sdkgen/modules/uid_audit/uid_audit.o
 - Python 3.11+（解析 TOML 依赖 `tomllib`；3.10 会给出明确报错）。
 - `pytest` 用于 SDK 自身测试。
 - 主机 `cc`（gcc/clang）用于模块单测；缺失时自动跳过。
+
+[Optional ABK device plugin settings](docs/plugin-settings.md) are compiled from module.prop and settings.json independently of the selected Root provider.
