@@ -46,7 +46,10 @@ def items(value, limit):
 def validate_item(item):
     check(isinstance(item, dict), "item")
     kind = item.get("type")
-    common = "id title type description unit"
+    common = "id title type description unit visibleWhen restartRequired"
+    check(type(item.get("restartRequired", False)) is bool, "restartRequired")
+    if item.get("restartRequired"):
+        check(kind != "info", "restartRequired")
     text(item.get("title"), "title")
     for key in ("description", "unit"):
         if key in item:
@@ -90,11 +93,19 @@ def compile_pack(root, props):
     path = _file(root, name)
     check(path.is_file() and path.stat().st_size <= 32768, "settings file")
     spec = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
-    fields(spec, "schema title groups storage")
+    fields(spec, "schema title groups storage i18n")
+    translations = spec.get("i18n", {})
+    check(isinstance(translations, dict) and len(translations) <= 16, "i18n")
+    for locale, labels in translations.items():
+        check(re.fullmatch(r"[a-z]{2,3}(-[A-Z]{2})?", locale), "locale")
+        check(isinstance(labels, dict), "labels")
+        for original, label in labels.items():
+            text(original, "original")
+            text(label, "translation")
     check(integer(spec.get("schema")) == 1, "schema")
     check(spec.get("storage", "runtime") in ("runtime", "plugin", "persistent"), "storage")
     text(spec.get("title"), "title")
-    keys, groups, rules = set(), set(), []
+    keys, groups, rules = {}, set(), []
     for group in items(spec.get("groups"), 12):
         fields(group, "id title items")
         text(group.get("title"), "title")
@@ -105,7 +116,15 @@ def compile_pack(root, props):
             rules.append(validate_item(item))
             key = item["id"]
             check(key not in keys, key)
-            keys.add(key)
+            if "visibleWhen" in item:
+                when = item["visibleWhen"]
+                fields(when, "id equals")
+                source = keys.get(identifier(when.get("id")))
+                value = integer(when.get("equals"))
+                check(source and source["type"] in ("switch", "select"), "visibleWhen source")
+                valid = (0, 1) if source["type"] == "switch" else [o["value"] for o in source["options"]]
+                check(value in valid, "visibleWhen value")
+            keys[key] = item
     check(len(rules) <= 32, "item count")
     spec.update(id=plugin, version=text(props.get("version", "1"), "version"))
     raw = json.dumps(spec, separators=(",", ":"), ensure_ascii=True)

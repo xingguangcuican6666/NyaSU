@@ -55,3 +55,22 @@ def test_storage_policy(tmp_path, storage):
             generate([entry])
     else:
         assert storage in generate([entry])
+
+
+def test_optional_display_metadata(tmp_path):
+    entry = pack(tmp_path, dict(type="switch", default=False))
+    path = tmp_path / "settings.json"
+    spec = json.loads(path.read_text())
+    spec["i18n"] = {"zh": {"Name": "开关"}}
+    child = dict(id="other", title="Other", type="switch", default=True,
+                 restartRequired=True, visibleWhen={"id": "key", "equals": 1})
+    spec["groups"][0]["items"].append(child)
+    path.write_text(json.dumps(spec))
+    assert "visibleWhen" in generate([entry])
+    for name, value in (("visibleWhen", {"id": "other", "equals": 1}),
+                        ("visibleWhen", {"id": "key", "equals": 3}),
+                        ("restartRequired", "true")):
+        spec["groups"][0]["items"][1] = dict(child, **{name: value})
+        path.write_text(json.dumps(spec))
+        with pytest.raises(ValueError):
+            generate([entry])
